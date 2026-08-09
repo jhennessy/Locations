@@ -15,9 +15,22 @@ struct FrequentPlacesView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                if isLoading {
-                    ProgressView("Loading places...")
+                if isLoading && places.isEmpty {
+                    ProgressView("Loading places…")
+                        .controlSize(.large)
                         .frame(maxWidth: .infinity, minHeight: 300)
+                } else if let errorMessage, places.isEmpty {
+                    ContentUnavailableView {
+                        Label("Couldn't Load Places", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Try Again") {
+                            Task { await loadPlaces() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 400)
                 } else if places.isEmpty {
                     ContentUnavailableView(
                         "No Frequent Places",
@@ -28,43 +41,59 @@ struct FrequentPlacesView: View {
                 } else {
                     VStack(spacing: 16) {
                         // Map with all known places
+                        // (padding applied below so cards align with the map)
                         Map(position: $cameraPosition) {
                             ForEach(places) { place in
                                 Annotation(
-                                    place.displayName,
+                                    place.displayTitle,
                                     coordinate: .init(
                                         latitude: place.latitude,
                                         longitude: place.longitude
                                     )
                                 ) {
-                                    ZStack {
-                                        Circle()
-                                            .fill(expandedPlaceId == place.id ? .blue : .orange)
-                                            .frame(width: 30, height: 30)
-                                        Text("\(place.visitCount)")
-                                            .font(.caption.bold())
-                                            .foregroundStyle(.white)
-                                    }
+                                    Text("\(place.visitCount)")
+                                        .font(.caption.bold())
+                                        .monospacedDigit()
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 7)
+                                        .frame(minWidth: 30, minHeight: 30)
+                                        .background(
+                                            expandedPlaceId == place.id ? Color.blue : Color.orange,
+                                            in: Capsule()
+                                        )
+                                        .overlay(Capsule().strokeBorder(.white, lineWidth: 1.5))
+                                        .shadow(color: .black.opacity(0.2), radius: 2, y: 1)
+                                        .accessibilityLabel(
+                                            "\(place.displayTitle), \(place.visitCount) visits"
+                                        )
                                 }
                             }
                         }
                         .frame(height: 300)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .padding(.horizontal)
 
                         // Ranked list
-                        LazyVStack(spacing: 8) {
+                        LazyVStack(spacing: 10) {
                             ForEach(Array(places.enumerated()), id: \.element.id) { index, place in
-                                placeRow(place, rank: index + 1)
-                                    .onTapGesture {
-                                        handlePlaceTap(place)
-                                    }
+                                Button {
+                                    handlePlaceTap(place)
+                                } label: {
+                                    placeRow(place, rank: index + 1)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityHint(
+                                    expandedPlaceId == place.id ? "Collapses visit history" : "Expands visit history"
+                                )
                             }
                         }
                         .padding(.horizontal)
                     }
+                    .padding(.top, 8)
+                    .padding(.bottom, 16)
                 }
             }
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("Frequent Places")
             .task {
                 await loadPlaces()
@@ -77,41 +106,51 @@ struct FrequentPlacesView: View {
 
     private func placeRow(_ place: PlaceInfo, rank: Int) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                // Rank badge
-                Text("#\(rank)")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 36)
+            HStack(alignment: .top, spacing: 12) {
+                // Rank badge. Top three get a filled treatment so the ranking
+                // reads without counting rows.
+                Text("\(rank)")
+                    .font(.footnote.weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(rank <= 3 ? .white : .secondary)
+                    .frame(minWidth: 26, minHeight: 26)
+                    .background {
+                        if rank <= 3 {
+                            Circle().fill(Color.accentColor)
+                        } else {
+                            Circle().fill(Color(.tertiarySystemFill))
+                        }
+                    }
+                    .accessibilityLabel("Rank \(rank)")
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(place.displayName)
-                        .font(.subheadline.bold())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(place.displayTitle)
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(2)
 
-                    if let address = place.address, place.name != nil {
-                        Text(address)
+                    // Previously gated on `place.name != nil`, which meant the
+                    // locality never showed for the (very common) unnamed place.
+                    if !place.displaySubtitle.isEmpty {
+                        Text(place.displaySubtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
 
-                    HStack(spacing: 16) {
-                        Label("\(place.visitCount) visits", systemImage: "arrow.counterclockwise")
-                        Label(place.formattedTotalTime, systemImage: "clock")
-                        Label("avg \(place.formattedAvgTime)", systemImage: "timer")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    statsRow(place)
+                        .padding(.top, 3)
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
 
-                Image(systemName: expandedPlaceId == place.id ? "chevron.up" : "chevron.down")
-                    .font(.caption)
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(expandedPlaceId == place.id ? 180 : 0))
+                    .frame(width: 28, height: 28)
+                    .accessibilityHidden(true)
             }
-            .padding()
+            .padding(12)
 
             // Expanded visits section
             if expandedPlaceId == place.id {
@@ -133,28 +172,60 @@ struct FrequentPlacesView: View {
                     Text("No visits found")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .padding()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
                 }
             }
         }
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    /// Visit count / total / average. Uses a wrapping layout because long-stay
+    /// durations ("12d 4h") no longer fit on one line at larger text sizes.
+    private func statsRow(_ place: PlaceInfo) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                statsContent(place)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                statsContent(place)
+            }
+        }
+        .font(.caption)
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(place.visitCount) visits, \(place.accessibleTotalTime) total, \(place.accessibleAvgTime) average"
+        )
+    }
+
+    @ViewBuilder
+    private func statsContent(_ place: PlaceInfo) -> some View {
+        Label("\(place.visitCount)", systemImage: "arrow.counterclockwise")
+        Label(place.formattedTotalTime, systemImage: "clock")
+        Label("avg \(place.formattedAvgTime)", systemImage: "timer")
     }
 
     private func visitRow(_ visit: VisitInfo) -> some View {
         HStack(spacing: 12) {
             Text(visit.formattedDuration)
-                .font(.caption.bold())
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
                 .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.blue, in: Capsule())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(visit.isLongStay ? Color.indigo : Color.blue, in: Capsule())
+                .fixedSize()
+                .accessibilityLabel("Duration \(visit.accessibleDuration)")
 
             VStack(alignment: .leading, spacing: 2) {
                 if let arrival = visit.arrivalDate {
                     Text(arrival, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
-                        .font(.caption.bold())
+                        .font(.caption.weight(.semibold))
                 }
                 HStack(spacing: 4) {
                     if let arrival = visit.arrivalDate {
@@ -166,13 +237,15 @@ struct FrequentPlacesView: View {
                     }
                 }
                 .font(.caption)
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
             }
 
-            Spacer()
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .accessibilityElement(children: .combine)
     }
 
     private func handlePlaceTap(_ place: PlaceInfo) {
@@ -208,6 +281,7 @@ struct FrequentPlacesView: View {
         isLoading = true
         do {
             places = try await api.fetchFrequentPlaces()
+            errorMessage = nil
             if let first = places.first {
                 cameraPosition = .region(MKCoordinateRegion(
                     center: .init(latitude: first.latitude, longitude: first.longitude),

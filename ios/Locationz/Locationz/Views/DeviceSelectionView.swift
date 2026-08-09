@@ -14,14 +14,29 @@ struct DeviceSelectionView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if isLoading {
-                    ProgressView("Loading devices...")
+                if isLoading && devices.isEmpty {
+                    ProgressView("Loading devices…")
+                        .controlSize(.large)
+                } else if let errorMessage, devices.isEmpty {
+                    ContentUnavailableView {
+                        Label("Couldn't Load Devices", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Try Again") {
+                            Task { await loadDevices() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 } else if devices.isEmpty {
-                    ContentUnavailableView(
-                        "No Devices",
-                        systemImage: "iphone.slash",
-                        description: Text("Register a device to start tracking locations.")
-                    )
+                    ContentUnavailableView {
+                        Label("No Devices", systemImage: "iphone.slash")
+                    } description: {
+                        Text("Register a device to start tracking locations.")
+                    } actions: {
+                        Button("Add Device") { showAddDevice = true }
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else {
                     List {
                         ForEach(devices) { device in
@@ -37,6 +52,7 @@ struct DeviceSelectionView: View {
                     Button(action: { showAddDevice = true }) {
                         Image(systemName: "plus")
                     }
+                    .accessibilityLabel("Add device")
                 }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Logout") {
@@ -69,30 +85,63 @@ struct DeviceSelectionView: View {
     }
 
     private func deviceRow(_ device: DeviceInfo) -> some View {
-        Button(action: { selectDevice(device) }) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
+        let isSelected = locationService.deviceId == device.id
+
+        return Button(action: { selectDevice(device) }) {
+            HStack(spacing: 12) {
+                Image(systemName: "iphone.gen3")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
                     Text(device.name)
                         .font(.headline)
-                    Text("ID: \(device.identifier)")
+                    Text(device.identifier)
                         .font(.caption)
+                        .monospaced()
                         .foregroundStyle(.secondary)
-                    if let lastSeen = device.lastSeen {
-                        Text("Last seen: \(lastSeen)")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let lastSeen = formattedLastSeen(device.lastSeen) {
+                        Text("Last seen \(lastSeen)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
 
-                if locationService.deviceId == device.id {
+                if isSelected {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+                        .font(.title3)
+                        .foregroundStyle(.white, .green)
+                        .accessibilityHidden(true)
                 }
             }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
         .foregroundStyle(.primary)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    /// Server sends naive ISO timestamps; show them relative ("2 hours ago")
+    /// rather than dumping the raw string.
+    private func formattedLastSeen(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var date = formatter.date(from: raw)
+        if date == nil {
+            let basic = ISO8601DateFormatter()
+            basic.formatOptions = [.withInternetDateTime]
+            date = basic.date(from: raw) ?? basic.date(from: raw + "Z")
+        }
+        guard let date else { return raw }
+        return date.formatted(.relative(presentation: .named))
     }
 
     private func selectDevice(_ device: DeviceInfo) {
@@ -103,6 +152,7 @@ struct DeviceSelectionView: View {
         isLoading = true
         do {
             devices = try await api.fetchDevices()
+            errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
         }

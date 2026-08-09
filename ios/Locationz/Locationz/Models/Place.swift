@@ -19,23 +19,43 @@ struct PlaceInfo: Codable, Identifiable {
         name ?? address ?? String(format: "%.5f, %.5f", latitude, longitude)
     }
 
+    /// Short leading line for list rows. Server data currently has no place
+    /// names, so this is almost always the shortened address.
+    var displayTitle: String {
+        if let name, !name.isEmpty { return name }
+        guard let address, !address.isEmpty else {
+            return String(format: "%.5f, %.5f", latitude, longitude)
+        }
+        return AddressFormatter.primary(address)
+    }
+
+    /// Locality context beneath `displayTitle`. When the place has a real name
+    /// the whole shortened address becomes the subtitle instead.
+    var displaySubtitle: String {
+        guard let address, !address.isEmpty else { return "" }
+        if let name, !name.isEmpty {
+            let primary = AddressFormatter.primary(address)
+            let secondary = AddressFormatter.secondary(address)
+            return secondary.isEmpty ? primary : "\(primary), \(secondary)"
+        }
+        return AddressFormatter.secondary(address)
+    }
+
     var formattedTotalTime: String {
-        formatDuration(totalDurationSeconds)
+        DurationFormatter.compact(totalDurationSeconds)
     }
 
     var formattedAvgTime: String {
         guard visitCount > 0 else { return "-" }
-        return formatDuration(totalDurationSeconds / visitCount)
+        return DurationFormatter.compact(totalDurationSeconds / visitCount)
     }
 
-    private func formatDuration(_ seconds: Int) -> String {
-        let minutes = seconds / 60
-        if minutes < 60 { return "\(minutes)m" }
-        let hours = minutes / 60
-        let remainingMin = minutes % 60
-        if hours < 24 { return "\(hours)h \(remainingMin)m" }
-        let days = hours / 24
-        let remainingHrs = hours % 24
-        return "\(days)d \(remainingHrs)h"
+    var accessibleTotalTime: String {
+        DurationFormatter.accessible(totalDurationSeconds)
+    }
+
+    var accessibleAvgTime: String {
+        guard visitCount > 0 else { return "unknown" }
+        return DurationFormatter.accessible(totalDurationSeconds / visitCount)
     }
 }

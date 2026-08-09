@@ -42,46 +42,15 @@ struct VisitsView: View {
         NavigationStack {
             Group {
                 if isLoading && visits.isEmpty {
-                    ProgressView("Loading visits...")
+                    ProgressView("Loading visits…")
+                        .controlSize(.large)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(.systemGroupedBackground))
                 } else {
                     VStack(spacing: 0) {
                         mapSection
                         dateNavigationBar
-
-                        if visits.isEmpty {
-                            ContentUnavailableView(
-                                showAllVisits ? "No Visits Yet" : "No Visits",
-                                systemImage: "mappin.slash",
-                                description: Text(showAllVisits
-                                    ? "Visits are detected when you stay in one place for at least 5 minutes."
-                                    : "No visits recorded on this day.")
-                            )
-                        } else {
-                            ScrollView {
-                                LazyVStack(spacing: 8) {
-                                    ForEach(visits) { visit in
-                                        visitRow(visit)
-                                            .onTapGesture {
-                                                withAnimation {
-                                                    cameraPosition = .region(MKCoordinateRegion(
-                                                        center: .init(
-                                                            latitude: visit.latitude,
-                                                            longitude: visit.longitude
-                                                        ),
-                                                        latitudinalMeters: 1000,
-                                                        longitudinalMeters: 1000
-                                                    ))
-                                                }
-                                            }
-                                    }
-                                }
-                                .padding(.horizontal)
-                                .padding(.top, 8)
-                            }
-                            .refreshable {
-                                await loadVisits()
-                            }
-                        }
+                        visitList
                     }
                 }
             }
@@ -92,6 +61,92 @@ struct VisitsView: View {
                 placeDetailSheet(detail)
             }
         }
+    }
+
+    // MARK: - Visit List
+
+    @ViewBuilder
+    private var visitList: some View {
+        if let errorMessage, visits.isEmpty {
+            ContentUnavailableView {
+                Label("Couldn't Load Visits", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(errorMessage)
+            } actions: {
+                Button("Try Again") {
+                    Task { await loadVisits() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemGroupedBackground))
+        } else if visits.isEmpty {
+            ContentUnavailableView(
+                showAllVisits ? "No Visits Yet" : "No Visits",
+                systemImage: "mappin.slash",
+                description: Text(showAllVisits
+                    ? "Visits are detected when you stay in one place for at least 5 minutes."
+                    : "No visits recorded on this day.")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemGroupedBackground))
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    summaryBar
+
+                    ForEach(visits) { visit in
+                        Button {
+                            withAnimation {
+                                cameraPosition = .region(MKCoordinateRegion(
+                                    center: .init(
+                                        latitude: visit.latitude,
+                                        longitude: visit.longitude
+                                    ),
+                                    latitudinalMeters: 1000,
+                                    longitudinalMeters: 1000
+                                ))
+                            }
+                        } label: {
+                            visitRow(visit)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Shows this visit on the map")
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 12)
+            }
+            .background(Color(.systemGroupedBackground))
+            .refreshable {
+                await loadVisits()
+            }
+        }
+    }
+
+    /// Visit count and total time recorded for the current selection.
+    private var summaryBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "mappin.and.ellipse")
+                .imageScale(.small)
+            Text("\(visits.count) visit\(visits.count == 1 ? "" : "s")")
+            Text("·")
+            Image(systemName: "clock")
+                .imageScale(.small)
+            Text(DurationFormatter.compact(totalDurationSeconds))
+            Spacer()
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(visits.count) visits, \(DurationFormatter.accessible(totalDurationSeconds)) total"
+        )
+        .padding(.horizontal, 4)
+    }
+
+    private var totalDurationSeconds: Int {
+        visits.reduce(0) { $0 + $1.durationSeconds }
     }
 
     // MARK: - Map
@@ -109,7 +164,7 @@ struct VisitsView: View {
                 if let placeVisits = visitsByPlace[placeId],
                    let representative = placeVisits.first {
                     Annotation(
-                        representative.displayLocation,
+                        representative.displayTitle,
                         coordinate: .init(
                             latitude: representative.latitude,
                             longitude: representative.longitude
@@ -119,14 +174,20 @@ struct VisitsView: View {
                             if placeVisits.count > 1 {
                                 Text("\(placeVisits.count)")
                                     .font(.caption2.bold())
+                                    .monospacedDigit()
                                     .foregroundStyle(.white)
-                                    .frame(width: 20, height: 20)
-                                    .background(.red, in: Circle())
+                                    .frame(minWidth: 20, minHeight: 20)
+                                    .background(.red, in: Capsule())
                             }
                             Image(systemName: "mappin.circle.fill")
-                                .foregroundStyle(.red)
                                 .font(.title2)
+                                .foregroundStyle(.white, .red)
+                                .shadow(color: .black.opacity(0.25), radius: 1, y: 1)
                         }
+                        .contentShape(Rectangle())
+                        .accessibilityLabel(
+                            "\(representative.displayTitle), \(placeVisits.count) visit\(placeVisits.count == 1 ? "" : "s")"
+                        )
                         .onTapGesture {
                             selectedPlaceDetail = PlaceDetail(
                                 id: placeId,
@@ -149,6 +210,10 @@ struct VisitsView: View {
             }
             .pickerStyle(.segmented)
             .frame(width: 220)
+            // Segmented controls wash out over satellite imagery without a
+            // backing surface.
+            .padding(4)
+            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .padding(8)
         }
     }
@@ -156,7 +221,7 @@ struct VisitsView: View {
     // MARK: - Date Navigation
 
     private var dateNavigationBar: some View {
-        HStack {
+        HStack(spacing: 4) {
             Button {
                 selectedDate = Calendar.current.date(byAdding: .day, value: -1, to: selectedDate) ?? selectedDate
                 showAllVisits = false
@@ -164,10 +229,13 @@ struct VisitsView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .fontWeight(.semibold)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .disabled(showAllVisits)
+            .accessibilityLabel("Previous day")
 
-            Spacer()
+            Spacer(minLength: 0)
 
             if showAllVisits {
                 Text("All Visits")
@@ -189,9 +257,12 @@ struct VisitsView: View {
                     .font(.headline)
                 }
                 .foregroundStyle(.primary)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .accessibilityHint("Jump to today")
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
             Button {
                 selectedDate = Calendar.current.date(byAdding: .day, value: 1, to: selectedDate) ?? selectedDate
@@ -200,12 +271,15 @@ struct VisitsView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .fontWeight(.semibold)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .disabled(showAllVisits || Calendar.current.isDateInToday(selectedDate))
+            .accessibilityLabel("Next day")
 
             Divider()
                 .frame(height: 20)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 2)
 
             Button(showAllVisits ? "Today" : "All") {
                 if showAllVisits {
@@ -216,11 +290,15 @@ struct VisitsView: View {
                 }
                 Task { await loadVisits() }
             }
-            .font(.subheadline.bold())
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 8)
         .background(Color(.secondarySystemBackground))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
     }
 
     // MARK: - Place Detail Sheet
@@ -228,31 +306,50 @@ struct VisitsView: View {
     private func placeDetailSheet(_ detail: PlaceDetail) -> some View {
         NavigationStack {
             List {
-                ForEach(detail.visits) { visit in
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let arrival = visit.arrivalDate {
-                            Text(arrival, format: .dateTime.weekday(.wide).month().day().year())
-                                .font(.subheadline.bold())
-                        }
-                        HStack {
+                // Full address once at the top, rather than repeated per row.
+                if let address = detail.visits.first?.address, !address.isEmpty {
+                    Section {
+                        Text(address)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                Section("\(detail.visits.count) visit\(detail.visits.count == 1 ? "" : "s")") {
+                    ForEach(detail.visits) { visit in
+                        VStack(alignment: .leading, spacing: 4) {
                             if let arrival = visit.arrivalDate {
-                                Text(arrival, format: .dateTime.hour().minute())
+                                Text(arrival, format: .dateTime.weekday(.wide).month().day().year())
+                                    .font(.subheadline.weight(.semibold))
                             }
-                            if let departure = visit.departureDate {
-                                Text("–")
-                                Text(departure, format: .dateTime.hour().minute())
+                            HStack(spacing: 4) {
+                                if let arrival = visit.arrivalDate {
+                                    Text(arrival, format: .dateTime.hour().minute())
+                                }
+                                if let departure = visit.departureDate {
+                                    Text("–")
+                                    Text(departure, format: .dateTime.hour().minute())
+                                }
+                                Spacer()
+                                Text(visit.formattedDuration)
+                                    .fontWeight(.medium)
+                                    .foregroundStyle(visit.isLongStay ? Color.indigo : .secondary)
+                                    .accessibilityLabel(visit.accessibleDuration)
                             }
-                            Spacer()
-                            Text(visit.formattedDuration)
-                                .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                         }
-                        .font(.subheadline)
+                        .padding(.vertical, 2)
+                        .accessibilityElement(children: .combine)
                     }
                 }
             }
-            .navigationTitle(detail.visits.first?.displayLocation ?? "Visits")
+            .navigationTitle(detail.visits.first?.displayTitle ?? "Visits")
             .navigationBarTitleDisplayMode(.inline)
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
     }
 
@@ -260,45 +357,76 @@ struct VisitsView: View {
 
     private func visitRow(_ visit: VisitInfo) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            VStack {
-                Text(visit.formattedDuration)
-                    .font(.caption.bold())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.blue, in: Capsule())
-            }
-            .frame(width: 64)
+            // Leading duration badge. Long stays get a distinct tint so
+            // overnight/multi-day visits are scannable at a glance.
+            Text(visit.formattedDuration)
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(visit.isLongStay ? Color.indigo : Color.blue, in: Capsule())
+                .fixedSize()
+                .accessibilityLabel("Duration \(visit.accessibleDuration)")
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(visit.displayLocation)
-                    .font(.subheadline)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(visit.displayTitle)
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
 
+                if !visit.displaySubtitle.isEmpty {
+                    Text(visit.displaySubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
                 if let arrival = visit.arrivalDate {
-                    HStack(spacing: 4) {
-                        if showAllVisits {
-                            Text(arrival, format: .dateTime.month(.abbreviated).day())
-                        }
-                        Image(systemName: "arrow.down.circle")
-                            .foregroundStyle(.green)
-                        Text(arrival, format: .dateTime.hour().minute())
-                        if let departure = visit.departureDate {
-                            Image(systemName: "arrow.up.circle")
-                                .foregroundStyle(.red)
-                            Text(departure, format: .dateTime.hour().minute())
-                        }
-                    }
-                    .font(.subheadline)
+                    timeRangeLabel(visit: visit, arrival: arrival)
+                        .padding(.top, 2)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 0)
         }
-        .padding()
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
+    /// Arrival → departure times. Multi-day visits show the date on each end,
+    /// otherwise a bare time would be ambiguous.
+    private func timeRangeLabel(visit: VisitInfo, arrival: Date) -> some View {
+        let departure = visit.departureDate
+        let spansDays = departure.map { !Calendar.current.isDate($0, inSameDayAs: arrival) } ?? false
+        let showDate = showAllVisits || spansDays
+
+        return HStack(spacing: 5) {
+            Image(systemName: "arrow.down.right.circle.fill")
+                .foregroundStyle(.green)
+                .imageScale(.small)
+            Text(arrival, format: showDate
+                 ? .dateTime.month(.abbreviated).day().hour().minute()
+                 : .dateTime.hour().minute())
+
+            if let departure {
+                Image(systemName: "arrow.up.right.circle.fill")
+                    .foregroundStyle(.orange)
+                    .imageScale(.small)
+                    .padding(.leading, 2)
+                Text(departure, format: showDate
+                     ? .dateTime.month(.abbreviated).day().hour().minute()
+                     : .dateTime.hour().minute())
+            }
+        }
+        .font(.caption)
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
     }
 
     // MARK: - Data Loading
@@ -339,6 +467,7 @@ struct VisitsView: View {
             }
             // Sort earliest first
             visits.sort { ($0.arrivalDate ?? .distantPast) < ($1.arrivalDate ?? .distantPast) }
+            errorMessage = nil
             zoomToFitVisits()
         } catch {
             errorMessage = error.localizedDescription

@@ -14,7 +14,7 @@ struct RegisterView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Account Details") {
+                Section {
                     TextField("Username", text: $username)
                         .textContentType(.username)
                         .autocorrectionDisabled()
@@ -31,26 +31,37 @@ struct RegisterView: View {
 
                     SecureField("Confirm Password", text: $confirmPassword)
                         .textContentType(.newPassword)
+                } header: {
+                    Text("Account Details")
+                } footer: {
+                    // Explain why the button is disabled rather than leaving
+                    // the user guessing.
+                    if !confirmPassword.isEmpty && password != confirmPassword {
+                        Label("Passwords don't match", systemImage: "exclamationmark.circle.fill")
+                            .foregroundStyle(.red)
+                    }
                 }
 
                 if let error = errorMessage {
                     Section {
-                        Text(error)
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.red)
                     }
                 }
 
                 Section {
                     Button(action: register) {
-                        if isLoading {
-                            ProgressView()
-                                .frame(maxWidth: .infinity)
-                        } else {
-                            Text("Create Account")
-                                .frame(maxWidth: .infinity)
+                        Group {
+                            if isLoading {
+                                ProgressView()
+                            } else {
+                                Text("Create Account").fontWeight(.semibold)
+                            }
                         }
+                        .frame(maxWidth: .infinity, minHeight: 28)
                     }
                     .disabled(!isValid || isLoading)
+                    .accessibilityLabel(isLoading ? "Creating account" : "Create Account")
                 }
             }
             .navigationTitle("Register")
