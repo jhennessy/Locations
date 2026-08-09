@@ -2,5 +2,19 @@ __pycache__/
 *.pyc
 *.pyo
 *.db
+*.db-wal
+*.db-shm
 .pytest_cache/
 .env
+
+# Local runtime artefacts
+*.log
+*.log.[0-9]
+server/data/
+server/.nicegui/
+
+# Editor / tooling
+.idea/
+.claude/
+xcuserdata/
+.DS_Store

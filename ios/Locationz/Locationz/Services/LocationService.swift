@@ -172,12 +172,11 @@ class LocationService: NSObject, ObservableObject {
     override init() {
         let aggressive = UserDefaults.standard.bool(forKey: "aggressive_upload")
         self.aggressiveUpload = aggressive
-        // Default to true if key has never been set
-        if UserDefaults.standard.object(forKey: "ble_enabled") == nil {
-            self.bleEnabled = true
-        } else {
-            self.bleEnabled = UserDefaults.standard.bool(forKey: "ble_enabled")
-        }
+        // Bluetooth mesh is retired: it stays off regardless of what an earlier
+        // build persisted.  Assigning in init() does not fire didSet, so the
+        // stored default is rewritten explicitly to keep UserDefaults honest.
+        self.bleEnabled = false
+        UserDefaults.standard.set(false, forKey: "ble_enabled")
         super.init()
         if aggressive {
             batchSize = 1
