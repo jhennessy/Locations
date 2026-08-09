@@ -319,12 +319,19 @@ struct VisitsView: View {
                 Section("\(detail.visits.count) visit\(detail.visits.count == 1 ? "" : "s")") {
                     ForEach(detail.visits) { visit in
                         VStack(alignment: .leading, spacing: 4) {
+                            // Relative for the last month, absolute date beyond.
                             if let arrival = visit.arrivalDate {
-                                Text(arrival, format: .dateTime.weekday(.wide).month().day().year())
+                                Text(VisitDateFormatter.display(arrival))
                                     .font(.subheadline.weight(.semibold))
                             }
                             HStack(spacing: 4) {
                                 if let arrival = visit.arrivalDate {
+                                    // Keep the concrete day visible when the
+                                    // heading above is only relative.
+                                    if visit.hasRelativeDate {
+                                        Text(arrival, format: .dateTime.month(.abbreviated).day())
+                                        Text("·")
+                                    }
                                     Text(arrival, format: .dateTime.hour().minute())
                                 }
                                 if let departure = visit.departureDate {
@@ -382,6 +389,16 @@ struct VisitsView: View {
                 }
 
                 if let arrival = visit.arrivalDate {
+                    // In the all-visits list the rows span months, so lead with
+                    // how long ago it was; the single-day view already has the
+                    // date in its navigation bar.
+                    if showAllVisits {
+                        Text(VisitDateFormatter.display(arrival))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+                    }
+
                     timeRangeLabel(visit: visit, arrival: arrival)
                         .padding(.top, 2)
                 }
