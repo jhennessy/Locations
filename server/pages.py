@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from auth import create_token, hash_password, verify_password, decode_token
 from database import SessionLocal, DEFAULT_THRESHOLDS
 from models import User, Device, Location, Visit, Place, Config, ReprocessingJob
-from processing import reprocess_all
+from processing import absorb_nearby_places, get_thresholds, reprocess_all
 
 
 async def _ensure_timezone():
@@ -871,6 +871,9 @@ async def places_page():
                 # Table
                 rows = [
                     {
+                        # A pin marks a place the user has corrected by hand;
+                        # those are protected from drift and snap more widely.
+                        "kind": "📍 Custom" if p.is_manual else "auto",
                         "name": p.name or "-",
                         "address": p.address or f"{p.latitude:.5f}, {p.longitude:.5f}",
                         "visits": p.visit_count,
@@ -881,6 +884,7 @@ async def places_page():
                     for p in places
                 ]
                 columns = [
+                    {"name": "kind", "label": "", "field": "kind", "align": "left"},
                     {"name": "name", "label": "Name", "field": "name", "align": "left"},
                     {"name": "address", "label": "Address", "field": "address", "align": "left"},
                     {"name": "visits", "label": "Visits", "field": "visits"},
@@ -903,8 +907,20 @@ async def places_page():
                     place = rdb.query(Place).filter(Place.id == sel_place.value).first()
                     if place:
                         place.name = new_name.value
+                        # Naming a place is a correction, so protect it the same
+                        # way the API does: custom places snap more widely, never
+                        # drift, and pull nearby auto places in.
+                        place.is_manual = True
+                        rdb.flush()
+                        absorbed = absorb_nearby_places(rdb, place, get_thresholds(rdb))
                         rdb.commit()
-                        ui.notify(f"Renamed to '{new_name.value}'", type="positive")
+                        msg = f"Renamed to '{new_name.value}'"
+                        if absorbed["absorbed"]:
+                            msg += (
+                                f" — absorbed {absorbed['absorbed']} nearby place(s), "
+                                f"{absorbed['visits_moved']} visit(s) moved"
+                            )
+                        ui.notify(msg, type="positive")
                     rdb.close()
                     render_places()
 

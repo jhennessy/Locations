@@ -83,6 +83,13 @@ def _migrate():
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE visits ADD COLUMN is_open BOOLEAN DEFAULT 0"))
 
+    if "places" in insp.get_table_names():
+        columns = {c["name"] for c in insp.get_columns("places")}
+        if "is_manual" not in columns:
+            logger.info("Migrating: adding is_manual column to places table")
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE places ADD COLUMN is_manual BOOLEAN DEFAULT 0"))
+
 
 def _seed_admin():
     """Create the default admin user if it doesn't exist."""

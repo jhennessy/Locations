@@ -42,6 +42,7 @@ VISIT_RADIUS_M = 50.0              # P95 of GPS scatter at known places
 LIFECYCLE_RADIUS_M = 150.0         # relaxed radius for lifecycle events (GPS drift)
 MIN_VISIT_DURATION_S = 300         # 5 minutes
 PLACE_SNAP_RADIUS_M = 75.0        # snap to existing place within this distance
+MANUAL_SNAP_MULTIPLIER = 2.0       # user-corrected places snap over 2x the radius
 MAX_SILENCE_BRIDGE_S = 86400       # 24h: longest silence still credited to a visit.
                                    # Chosen from the data: silences up to 24h end
                                    # within ~300m of where they began (the user
@@ -61,6 +62,7 @@ def get_thresholds(db: Session) -> dict:
         "min_visit_duration_s": MIN_VISIT_DURATION_S,
         "place_snap_radius_m": PLACE_SNAP_RADIUS_M,
         "max_silence_bridge_s": MAX_SILENCE_BRIDGE_S,
+        "manual_snap_multiplier": MANUAL_SNAP_MULTIPLIER,
     }
     rows = db.query(Config).filter(Config.key.in_(defaults.keys())).all()
     for row in rows:
@@ -445,29 +447,45 @@ def snap_to_place(
     lon: float,
     thresholds: dict | None = None,
 ) -> Place:
-    """Find the nearest existing Place within place_snap_radius_m, or create one."""
-    snap_radius = (thresholds or {}).get("place_snap_radius_m", PLACE_SNAP_RADIUS_M)
+    """Find the nearest existing Place within snapping range, or create one.
+
+    A place the user has corrected by hand is treated as ground truth: it snaps
+    over a wider radius (``manual_snap_multiplier``) and is preferred over any
+    automatically-detected place, even a nearer one.  That is what makes a
+    correction stick — otherwise the next GPS cluster would just mint a fresh
+    auto place a few metres away and the correction would stop mattering.
+    """
+    thresholds = thresholds or {}
+    snap_radius = thresholds.get("place_snap_radius_m", PLACE_SNAP_RADIUS_M)
+    manual_mult = thresholds.get("manual_snap_multiplier", MANUAL_SNAP_MULTIPLIER)
     places = db.query(Place).filter(Place.user_id == user_id).all()
 
-    best_place = None
-    best_dist = float("inf")
+    best_manual = best_manual_dist = None
+    best_auto = best_auto_dist = None
 
     for p in places:
         d = haversine_m(lat, lon, p.latitude, p.longitude)
-        if d < best_dist:
-            best_dist = d
-            best_place = p
+        if p.is_manual:
+            if d <= snap_radius * manual_mult and (best_manual_dist is None or d < best_manual_dist):
+                best_manual, best_manual_dist = p, d
+        elif d <= snap_radius and (best_auto_dist is None or d < best_auto_dist):
+            best_auto, best_auto_dist = p, d
 
-    if best_place is not None and best_dist <= snap_radius:
+    # A manual place wins even when an auto place is closer.
+    if best_manual is not None:
+        return best_manual
+
+    if best_auto is not None:
         # Nudge the stored centroid toward this visit, weighted by how many
         # visits already shaped it.  Without this a Place keeps the coordinates
         # of its *first* visit forever, so an early GPS outlier permanently
         # offsets the snap disc for every later visit.  An established place
-        # barely moves; a new one converges quickly.
-        w = max(best_place.visit_count or 0, 0)
-        best_place.latitude = (best_place.latitude * w + lat) / (w + 1)
-        best_place.longitude = (best_place.longitude * w + lon) / (w + 1)
-        return best_place
+        # barely moves; a new one converges quickly.  Manual places are exempt:
+        # their coordinates are the user's answer and must not drift.
+        w = max(best_auto.visit_count or 0, 0)
+        best_auto.latitude = (best_auto.latitude * w + lat) / (w + 1)
+        best_auto.longitude = (best_auto.longitude * w + lon) / (w + 1)
+        return best_auto
 
     new_place = Place(
         user_id=user_id,
@@ -475,10 +493,85 @@ def snap_to_place(
         longitude=lon,
         visit_count=0,
         total_duration_seconds=0,
+        is_manual=False,
     )
     db.add(new_place)
     db.flush()
     return new_place
+
+
+def absorb_nearby_places(
+    db: Session,
+    place: Place,
+    thresholds: dict | None = None,
+) -> dict:
+    """Pull auto-detected places near a custom place into it.
+
+    A correction has to apply to history as well as the future: the visits that
+    prompted it are already scattered across one or more auto places a few
+    metres away.  This repoints those visits at the custom place and removes the
+    emptied shells.
+
+    Returns ``{"absorbed": int, "visits_moved": int}``.
+    """
+    thresholds = thresholds or {}
+    snap_radius = thresholds.get("place_snap_radius_m", PLACE_SNAP_RADIUS_M)
+    manual_mult = thresholds.get("manual_snap_multiplier", MANUAL_SNAP_MULTIPLIER)
+    reach = snap_radius * manual_mult
+
+    candidates = (
+        db.query(Place)
+        .filter(
+            Place.user_id == place.user_id,
+            Place.id != place.id,
+            Place.is_manual.is_(False),
+        )
+        .all()
+    )
+
+    victims = [
+        p for p in candidates
+        if haversine_m(place.latitude, place.longitude, p.latitude, p.longitude) <= reach
+    ]
+    if not victims:
+        return {"absorbed": 0, "visits_moved": 0}
+
+    victim_ids = [p.id for p in victims]
+
+    # Repoint the visits BEFORE deleting anything.  Place.visits cascades with
+    # delete-orphan, so removing a place first would silently delete its visits.
+    moved = (
+        db.query(Visit)
+        .filter(Visit.place_id.in_(victim_ids))
+        .update({Visit.place_id: place.id}, synchronize_session=False)
+    )
+    db.flush()
+
+    for p in victims:
+        db.delete(p)
+    db.flush()
+
+    # Recompute from the visits themselves rather than summing the victims'
+    # counters, which may have drifted.
+    place.visit_count = (
+        db.query(func.count(Visit.id)).filter(Visit.place_id == place.id).scalar() or 0
+    )
+    place.total_duration_seconds = int(
+        db.query(func.coalesce(func.sum(Visit.duration_seconds), 0))
+        .filter(Visit.place_id == place.id)
+        .scalar()
+        or 0
+    )
+    # The address shown on each visit is denormalized, so refresh it too.
+    db.query(Visit).filter(Visit.place_id == place.id).update(
+        {Visit.address: place.address}, synchronize_session=False
+    )
+
+    logger.info(
+        "Place %d absorbed %d nearby places (%d visits moved)",
+        place.id, len(victims), moved,
+    )
+    return {"absorbed": len(victims), "visits_moved": moved}
 
 
 # ---------------------------------------------------------------------------
@@ -522,20 +615,35 @@ def reverse_geocode(lat: float, lon: float) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 def reprocess_all(db: Session, user_id: int) -> dict:
-    """Delete all visits/places/device states for the user and reprocess.
+    """Rebuild all visits and places for the user from the raw locations.
 
-    Returns {"visits_created": int, "places_created": int}.
+    Custom places (``is_manual``) are *kept*: they are the user's corrections,
+    and regenerating would otherwise silently discard every name, address and
+    position they have fixed by hand.  Their counters are zeroed and the rebuilt
+    visits re-snap onto them, so they end up with fresh, correct totals while
+    keeping their identity.
+
+    Returns ``{"visits_created": int, "places_created": int, "places_kept": int}``.
     """
     thresholds = get_thresholds(db)
 
     devices = db.query(Device).filter(Device.user_id == user_id).all()
     device_ids = [d.id for d in devices]
 
-    # Clean slate
+    # Clean slate, except for the user's own corrections.
     if device_ids:
         db.query(Visit).filter(Visit.device_id.in_(device_ids)).delete(synchronize_session=False)
         db.query(DeviceState).filter(DeviceState.device_id.in_(device_ids)).delete(synchronize_session=False)
-    db.query(Place).filter(Place.user_id == user_id).delete(synchronize_session=False)
+    db.query(Place).filter(
+        Place.user_id == user_id, Place.is_manual.is_(False)
+    ).delete(synchronize_session=False)
+
+    kept = db.query(Place).filter(Place.user_id == user_id, Place.is_manual.is_(True)).all()
+    for place in kept:
+        # The visits that produced these totals have just been deleted; the
+        # rebuild will re-count them from scratch.
+        place.visit_count = 0
+        place.total_duration_seconds = 0
     db.commit()
 
     total_visits = 0
@@ -572,9 +680,16 @@ def reprocess_all(db: Session, user_id: int) -> dict:
 
     db.commit()
 
-    places_created = db.query(Place).filter(Place.user_id == user_id).count()
-    logger.info(
-        "Reprocessed user=%d: %d visits, %d places created",
-        user_id, total_visits, places_created,
+    places_kept = len(kept)
+    places_created = (
+        db.query(Place).filter(Place.user_id == user_id).count() - places_kept
     )
-    return {"visits_created": total_visits, "places_created": places_created}
+    logger.info(
+        "Reprocessed user=%d: %d visits, %d places created, %d custom places kept",
+        user_id, total_visits, places_created, places_kept,
+    )
+    return {
+        "visits_created": total_visits,
+        "places_created": places_created,
+        "places_kept": places_kept,
+    }

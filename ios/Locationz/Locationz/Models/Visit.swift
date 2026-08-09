@@ -119,6 +119,51 @@ enum DurationFormatter {
     }
 }
 
+/// Shared date formatting for visit timestamps.
+///
+/// Recent visits are far easier to place relative to now ("3 days ago") than as
+/// an absolute date, but that stops being true once enough time has passed —
+/// "43 weeks ago" is worse than the date itself. So anything within the last
+/// month reads relative, and anything older reads as a calendar date.
+enum VisitDateFormatter {
+    /// Visits at or under this age are shown relative to now.
+    static let relativeCutoff: TimeInterval = 30 * 24 * 3600
+
+    private static let relative: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .full
+        return f
+    }()
+
+    private static let absolute: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEE d MMM yyyy")
+        return f
+    }()
+
+    /// True when `date` is recent enough to be worth showing relatively.
+    static func isRecent(_ date: Date, now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince(date)
+        // Future timestamps (clock skew between phone and server) are recent.
+        return age < relativeCutoff
+    }
+
+    /// "3 days ago" / "yesterday" for the last month, otherwise "Mon 4 Mar 2024".
+    ///
+    /// Calendar-relative phrasing ("yesterday") is preferred where it applies,
+    /// since `RelativeDateTimeFormatter` alone would say "1 day ago".
+    static func display(_ date: Date, now: Date = Date()) -> String {
+        guard isRecent(date, now: now) else {
+            return absolute.string(from: date)
+        }
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "Today" }
+        if calendar.isDateInYesterday(date) { return "Yesterday" }
+        if calendar.isDateInTomorrow(date) { return "Tomorrow" }
+        return relative.localizedString(for: date, relativeTo: now)
+    }
+}
+
 struct VisitInfo: Codable, Identifiable {
     let id: Int
     let deviceId: Int
@@ -169,6 +214,20 @@ struct VisitInfo: Codable, Identifiable {
 
     var arrivalDate: Date? { Self.parseDate(arrival) }
     var departureDate: Date? { Self.parseDate(departure) }
+
+    /// Arrival shown relative to now when recent, as a date when older.
+    /// Empty when the server timestamp could not be parsed.
+    var displayDate: String {
+        guard let arrivalDate else { return "" }
+        return VisitDateFormatter.display(arrivalDate)
+    }
+
+    /// Whether `displayDate` is currently phrased relatively. Views use this to
+    /// decide if the absolute date still needs to be shown alongside it.
+    var hasRelativeDate: Bool {
+        guard let arrivalDate else { return false }
+        return VisitDateFormatter.isRecent(arrivalDate)
+    }
 
     var displayLocation: String {
         address ?? String(format: "%.5f, %.5f", latitude, longitude)

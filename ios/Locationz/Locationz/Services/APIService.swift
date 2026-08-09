@@ -280,6 +280,47 @@ class APIService: ObservableObject {
         return try JSONDecoder().decode([VisitInfo].self, from: data)
     }
 
+    /// Correct a place. Any field left `nil` is unchanged server-side.
+    ///
+    /// Editing marks the place custom, so the server stops drifting it with the
+    /// GPS centroid. `absorbNearby` also applies the correction retroactively,
+    /// pulling in nearby auto-detected places and repointing their visits.
+    ///
+    /// - Note: the server rejects a latitude without a longitude (and vice
+    ///   versa) with a 422, so both are sent together or not at all.
+    func updatePlace(
+        id: Int,
+        name: String? = nil,
+        address: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        absorbNearby: Bool = true
+    ) async throws -> PlaceInfo {
+        let coordinate: (latitude: Double, longitude: Double)?
+        if let latitude, let longitude {
+            coordinate = (latitude, longitude)
+        } else {
+            coordinate = nil
+        }
+
+        let body = try JSONEncoder().encode(PlaceUpdateRequest(
+            name: name,
+            address: address,
+            latitude: coordinate?.latitude,
+            longitude: coordinate?.longitude,
+            absorbNearby: absorbNearby
+        ))
+        let data = try await makeRequest(path: "/api/places/\(id)", method: "PUT", body: body)
+        return try JSONDecoder().decode(PlaceInfo.self, from: data)
+    }
+
+    /// Demote a custom place back to auto-managed. Name, address and position
+    /// are kept — only the protection against drift is dropped.
+    func clearCustomPlace(id: Int) async throws -> PlaceInfo {
+        let data = try await makeRequest(path: "/api/places/\(id)/custom", method: "DELETE")
+        return try JSONDecoder().decode(PlaceInfo.self, from: data)
+    }
+
     // MARK: - Positions (live sharing)
 
     func updatePosition(deviceId: Int, latitude: Double, longitude: Double, altitude: Double?,
@@ -304,6 +345,24 @@ class APIService: ObservableObject {
             positions: positions
         ))
         _ = try await makeRequest(path: "/api/positions/relay", method: "POST", body: body)
+    }
+}
+
+// MARK: - Place API models
+
+/// Partial update for a place. `nil` fields are omitted from the encoded JSON
+/// (the default `JSONEncoder` behaviour), which the server reads as
+/// "leave unchanged".
+struct PlaceUpdateRequest: Codable {
+    let name: String?
+    let address: String?
+    let latitude: Double?
+    let longitude: Double?
+    let absorbNearby: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name, address, latitude, longitude
+        case absorbNearby = "absorb_nearby"
     }
 }
 

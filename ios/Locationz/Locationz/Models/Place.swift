@@ -8,11 +8,50 @@ struct PlaceInfo: Codable, Identifiable {
     let address: String?
     let visitCount: Int
     let totalDurationSeconds: Int
+    /// True when the user has corrected this place by hand. The server then
+    /// treats it as ground truth: it snaps over a wider radius, never drifts
+    /// with the centroid, and absorbs nearby auto-detected places.
+    let isManual: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, latitude, longitude, name, address
         case visitCount = "visit_count"
         case totalDurationSeconds = "total_duration_seconds"
+        case isManual = "is_manual"
+    }
+
+    init(
+        id: Int,
+        latitude: Double,
+        longitude: Double,
+        name: String?,
+        address: String?,
+        visitCount: Int,
+        totalDurationSeconds: Int,
+        isManual: Bool = false
+    ) {
+        self.id = id
+        self.latitude = latitude
+        self.longitude = longitude
+        self.name = name
+        self.address = address
+        self.visitCount = visitCount
+        self.totalDurationSeconds = totalDurationSeconds
+        self.isManual = isManual
+    }
+
+    /// `is_manual` is decoded leniently so responses from an older server (or
+    /// fixtures predating the field) still decode rather than throwing.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(Int.self, forKey: .id)
+        latitude = try container.decode(Double.self, forKey: .latitude)
+        longitude = try container.decode(Double.self, forKey: .longitude)
+        name = try container.decodeIfPresent(String.self, forKey: .name)
+        address = try container.decodeIfPresent(String.self, forKey: .address)
+        visitCount = try container.decode(Int.self, forKey: .visitCount)
+        totalDurationSeconds = try container.decode(Int.self, forKey: .totalDurationSeconds)
+        isManual = try container.decodeIfPresent(Bool.self, forKey: .isManual) ?? false
     }
 
     var displayName: String {
