@@ -70,6 +70,11 @@ class Place(Base):
     longitude = Column(Float, nullable=False)
     name = Column(String, nullable=True)
     address = Column(Text, nullable=True)
+    # Set when the user has corrected this place by hand.  Manual places are
+    # treated as ground truth: they snap over a wider radius, win ties against
+    # automatically-detected places, and their coordinates are never drifted by
+    # the running-centroid update.
+    is_manual = Column(Boolean, default=False)
     visit_count = Column(Integer, default=0)
     total_duration_seconds = Column(Integer, default=0)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)

@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from auth import create_token, decode_token, hash_password, verify_password, revoke_token, cleanup_expired_sessions
 from database import get_db
 from models import Device, Location, Place, User, Visit, CurrentPosition, Config
-from processing import process_device_locations
+from processing import absorb_nearby_places, get_thresholds, process_device_locations
 
 logger = logging.getLogger(__name__)
 
@@ -113,9 +113,20 @@ class PlaceResponse(BaseModel):
     address: Optional[str] = None
     visit_count: int
     total_duration_seconds: int
+    is_manual: bool = False
 
     class Config:
         from_attributes = True
+
+
+class PlaceUpdate(BaseModel):
+    """Partial update for a place.  Omitted fields are left unchanged."""
+
+    name: Optional[str] = None
+    address: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    absorb_nearby: bool = True
 
 
 class ChangePasswordRequest(BaseModel):
@@ -566,6 +577,7 @@ def get_places(user: User = Depends(get_current_user), db: Session = Depends(get
             address=p.address,
             visit_count=p.visit_count,
             total_duration_seconds=p.total_duration_seconds,
+            is_manual=bool(p.is_manual),
         )
         for p in places
     ]
@@ -594,6 +606,7 @@ def get_frequent_places(
             address=p.address,
             visit_count=p.visit_count,
             total_duration_seconds=p.total_duration_seconds,
+            is_manual=bool(p.is_manual),
         )
         for p in places
     ]
@@ -642,12 +655,110 @@ def update_place_name(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Rename a place.  Kept for older clients; prefer PUT /places/{id}."""
     place = db.query(Place).filter(Place.id == place_id, Place.user_id == user.id).first()
     if not place:
         raise HTTPException(status_code=404, detail="Place not found")
     place.name = body.get("name", place.name)
+    place.is_manual = True
     db.commit()
     return {"id": place.id, "name": place.name}
+
+
+@router.put("/places/{place_id}", response_model=PlaceResponse)
+def update_place(
+    place_id: int,
+    req: PlaceUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Correct a place — its name, address, and/or position.
+
+    Editing a place marks it *custom*: it then snaps over a wider radius than an
+    auto-detected place and is never moved by the running-centroid update, so
+    the correction sticks instead of being re-fragmented by the next GPS cluster.
+
+    By default the correction is also applied backwards: nearby auto-detected
+    places are absorbed, their visits repointed here.  Pass
+    ``absorb_nearby=false`` to skip that.
+    """
+    place = db.query(Place).filter(Place.id == place_id, Place.user_id == user.id).first()
+    if not place:
+        raise HTTPException(status_code=404, detail="Place not found")
+
+    if req.latitude is not None and not (-90 <= req.latitude <= 90):
+        raise HTTPException(status_code=422, detail="latitude out of range")
+    if req.longitude is not None and not (-180 <= req.longitude <= 180):
+        raise HTTPException(status_code=422, detail="longitude out of range")
+    if (req.latitude is None) != (req.longitude is None):
+        raise HTTPException(
+            status_code=422, detail="latitude and longitude must be given together"
+        )
+
+    if req.name is not None:
+        place.name = req.name or None
+    if req.address is not None:
+        place.address = req.address or None
+    if req.latitude is not None:
+        place.latitude = req.latitude
+        place.longitude = req.longitude
+    place.is_manual = True
+    db.flush()
+
+    absorbed = {"absorbed": 0, "visits_moved": 0}
+    if req.absorb_nearby:
+        absorbed = absorb_nearby_places(db, place, get_thresholds(db))
+
+    # Keep the denormalized address on this place's visits in step.
+    db.query(Visit).filter(Visit.place_id == place.id).update(
+        {Visit.address: place.address}, synchronize_session=False
+    )
+    db.commit()
+    db.refresh(place)
+
+    logger.info(
+        "Place %d corrected by user %d (absorbed %d nearby, %d visits moved)",
+        place.id, user.id, absorbed["absorbed"], absorbed["visits_moved"],
+    )
+    return PlaceResponse(
+        id=place.id,
+        latitude=place.latitude,
+        longitude=place.longitude,
+        name=place.name,
+        address=place.address,
+        visit_count=place.visit_count,
+        total_duration_seconds=place.total_duration_seconds,
+        is_manual=bool(place.is_manual),
+    )
+
+
+@router.delete("/places/{place_id}/custom", response_model=PlaceResponse)
+def clear_place_custom_flag(
+    place_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Demote a custom place back to an automatically-managed one.
+
+    The name, address, and position are kept — only the protection is dropped,
+    so the place resumes normal snapping and centroid drift.
+    """
+    place = db.query(Place).filter(Place.id == place_id, Place.user_id == user.id).first()
+    if not place:
+        raise HTTPException(status_code=404, detail="Place not found")
+    place.is_manual = False
+    db.commit()
+    db.refresh(place)
+    return PlaceResponse(
+        id=place.id,
+        latitude=place.latitude,
+        longitude=place.longitude,
+        name=place.name,
+        address=place.address,
+        visit_count=place.visit_count,
+        total_duration_seconds=place.total_duration_seconds,
+        is_manual=bool(place.is_manual),
+    )
 
 
 # ---------------------------------------------------------------------------

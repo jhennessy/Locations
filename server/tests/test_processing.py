@@ -13,6 +13,7 @@ from database import Base
 from processing import (
     haversine_m,
     snap_to_place,
+    absorb_nearby_places,
     process_device_locations,
     reprocess_all,
     _run_state_machine,
@@ -477,6 +478,170 @@ class TestStateMachine:
         summed = sum(v.duration_seconds for v in db.query(Visit).filter(Visit.place_id == place.id))
         assert place.total_duration_seconds == summed
         assert place.total_duration_seconds >= 150 * 60
+
+    def test_absorb_moves_visits_and_does_not_delete_them(self, db, test_user, test_device):
+        """Absorbing must repoint visits, never cascade-delete them.
+
+        Place.visits cascades with delete-orphan, so deleting a place before its
+        visits are repointed would silently destroy them.
+        """
+        manual = Place(
+            user_id=test_user.id, latitude=47.3823, longitude=8.4966,
+            name="Blue Bottle", address="Anemonenstrasse 40g",
+            visit_count=0, total_duration_seconds=0, is_manual=True,
+        )
+        near = Place(
+            user_id=test_user.id, latitude=47.38290, longitude=8.4966,
+            visit_count=2, total_duration_seconds=1200, is_manual=False,
+        )
+        far = Place(
+            user_id=test_user.id, latitude=47.3900, longitude=8.5100,
+            visit_count=1, total_duration_seconds=600, is_manual=False,
+        )
+        db.add_all([manual, near, far])
+        db.flush()
+
+        base = datetime.datetime(2024, 1, 15, 9, 0, 0)
+        near_visits = [
+            Visit(device_id=test_device.id, place_id=near.id,
+                  latitude=near.latitude, longitude=near.longitude,
+                  arrival=base, departure=base + datetime.timedelta(minutes=10),
+                  duration_seconds=600, is_open=False),
+            Visit(device_id=test_device.id, place_id=near.id,
+                  latitude=near.latitude, longitude=near.longitude,
+                  arrival=base + datetime.timedelta(hours=2),
+                  departure=base + datetime.timedelta(hours=2, minutes=10),
+                  duration_seconds=600, is_open=False),
+        ]
+        far_visit = Visit(
+            device_id=test_device.id, place_id=far.id,
+            latitude=far.latitude, longitude=far.longitude,
+            arrival=base + datetime.timedelta(hours=5),
+            departure=base + datetime.timedelta(hours=5, minutes=10),
+            duration_seconds=600, is_open=False,
+        )
+        db.add_all(near_visits + [far_visit])
+        db.flush()
+        total_before = db.query(Visit).count()
+
+        result = absorb_nearby_places(
+            db, manual, {"place_snap_radius_m": 80.0, "manual_snap_multiplier": 2.0}
+        )
+        db.flush()
+
+        assert result["absorbed"] == 1
+        assert result["visits_moved"] == 2
+        # Nothing was destroyed.
+        assert db.query(Visit).count() == total_before
+        # The near place is gone, its visits now belong to the manual place.
+        assert db.query(Place).filter(Place.id == near.id).first() is None
+        assert db.query(Visit).filter(Visit.place_id == manual.id).count() == 2
+        # The distant place is untouched.
+        assert db.query(Place).filter(Place.id == far.id).first() is not None
+        assert far_visit.place_id == far.id
+        # Counters recomputed from the visits themselves.
+        assert manual.visit_count == 2
+        assert manual.total_duration_seconds == 1200
+        # Denormalized address refreshed on the moved visits.
+        assert all(v.address == "Anemonenstrasse 40g"
+                   for v in db.query(Visit).filter(Visit.place_id == manual.id))
+
+    def test_reprocess_keeps_custom_places(self, db, test_user, test_device):
+        """A regenerate must not discard the user's corrections."""
+        custom = Place(
+            user_id=test_user.id, latitude=47.3823, longitude=8.4966,
+            name="Home", address="Anemonenstrasse 40g",
+            visit_count=9, total_duration_seconds=99999, is_manual=True,
+        )
+        auto = Place(
+            user_id=test_user.id, latitude=47.4000, longitude=8.6000,
+            visit_count=3, total_duration_seconds=1800, is_manual=False,
+        )
+        db.add_all([custom, auto])
+        db.flush()
+        custom_id, auto_id = custom.id, auto.id
+
+        with patch("processing.reverse_geocode", return_value=None):
+            result = reprocess_all(db, test_user.id)
+        # The deletes were bulk (synchronize_session=False), so drop anything
+        # still cached in the identity map before asserting.
+        db.expire_all()
+
+        survivor = db.query(Place).filter(Place.id == custom_id).first()
+        assert survivor is not None, "the custom place was destroyed"
+        assert survivor.name == "Home"
+        assert survivor.address == "Anemonenstrasse 40g"
+        assert survivor.latitude == 47.3823
+        assert survivor.is_manual is True
+        assert result["places_kept"] == 1
+        # The auto place is gone; it gets rebuilt from raw data if warranted.
+        assert db.query(Place).filter(Place.id == auto_id).first() is None
+
+    def test_absorb_ignores_other_manual_places(self, db, test_user):
+        """One custom place must not swallow another."""
+        a = Place(user_id=test_user.id, latitude=47.3823, longitude=8.4966,
+                  visit_count=0, total_duration_seconds=0, is_manual=True)
+        b = Place(user_id=test_user.id, latitude=47.38290, longitude=8.4966,
+                  visit_count=0, total_duration_seconds=0, is_manual=True)
+        db.add_all([a, b])
+        db.flush()
+
+        result = absorb_nearby_places(
+            db, a, {"place_snap_radius_m": 80.0, "manual_snap_multiplier": 2.0}
+        )
+        assert result["absorbed"] == 0
+        assert db.query(Place).filter(Place.id == b.id).first() is not None
+
+    def test_manual_place_wins_over_closer_auto_place(self, db, test_user):
+        """A custom place is ground truth: it beats a nearer auto place."""
+        auto = snap_to_place(db, test_user.id, 47.3823, 8.4966, {"place_snap_radius_m": 80.0})
+        auto.visit_count = 1
+        manual = Place(
+            user_id=test_user.id, latitude=47.38300, longitude=8.4966,
+            visit_count=0, total_duration_seconds=0, is_manual=True,
+        )
+        db.add(manual)
+        db.flush()
+
+        # A point right on top of the auto place: the manual one is ~78m away
+        # but must still win.
+        chosen = snap_to_place(
+            db, test_user.id, 47.3823, 8.4966,
+            {"place_snap_radius_m": 80.0, "manual_snap_multiplier": 2.0},
+        )
+        assert chosen.id == manual.id
+
+    def test_manual_place_centroid_never_drifts(self, db, test_user):
+        """The user's chosen coordinates must not be averaged away."""
+        manual = Place(
+            user_id=test_user.id, latitude=47.3823, longitude=8.4966,
+            visit_count=5, total_duration_seconds=0, is_manual=True,
+        )
+        db.add(manual)
+        db.flush()
+        lat, lon = manual.latitude, manual.longitude
+
+        snap_to_place(db, test_user.id, 47.38270, 8.49700,
+                      {"place_snap_radius_m": 80.0, "manual_snap_multiplier": 2.0})
+        assert manual.latitude == lat
+        assert manual.longitude == lon
+
+    def test_manual_place_beyond_widened_radius_is_not_used(self, db, test_user):
+        """The widened radius is still a radius, not unlimited reach."""
+        manual = Place(
+            user_id=test_user.id, latitude=47.3823, longitude=8.4966,
+            visit_count=0, total_duration_seconds=0, is_manual=True,
+        )
+        db.add(manual)
+        db.flush()
+
+        # ~330m away: outside 80 * 2.
+        chosen = snap_to_place(
+            db, test_user.id, 47.38530, 8.4966,
+            {"place_snap_radius_m": 80.0, "manual_snap_multiplier": 2.0},
+        )
+        assert chosen.id != manual.id
+        assert chosen.is_manual in (False, None)
 
     def test_snap_updates_centroid_toward_new_visit(self, db, test_user):
         """Snapping nudges the stored centroid instead of freezing it forever."""
