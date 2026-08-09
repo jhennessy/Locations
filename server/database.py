@@ -112,6 +112,7 @@ DEFAULT_THRESHOLDS = {
     "min_visit_duration_s": "300",
     "place_snap_radius_m": "75.0",
     "position_ttl_seconds": "300",
+    "max_silence_bridge_s": "86400",
 }
 
 

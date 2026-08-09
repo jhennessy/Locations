@@ -11,60 +11,87 @@ struct LoginView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 24) {
-                Spacer()
+            ScrollView {
+                VStack(spacing: 24) {
+                    VStack(spacing: 12) {
+                        Image(systemName: "location.circle.fill")
+                            .font(.system(size: 64))
+                            .foregroundStyle(.white, Color.accentColor)
+                            .accessibilityHidden(true)
 
-                Image(systemName: "location.circle.fill")
-                    .font(.system(size: 64))
-                    .foregroundStyle(.blue)
+                        Text("Locationz")
+                            .font(.largeTitle.bold())
 
-                Text("Locationz")
-                    .font(.largeTitle.bold())
-
-                Text("Sign in to start tracking")
-                    .foregroundStyle(.secondary)
-
-                VStack(spacing: 16) {
-                    TextField("Username", text: $username)
-                        .textFieldStyle(.roundedBorder)
-                        .textContentType(.username)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-
-                    SecureField("Password", text: $password)
-                        .textFieldStyle(.roundedBorder)
-                        .textContentType(.password)
-
-                    if let error = errorMessage {
-                        Text(error)
-                            .foregroundStyle(.red)
-                            .font(.caption)
+                        Text("Sign in to start tracking")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.top, 48)
 
-                    Button(action: login) {
-                        if isLoading {
-                            ProgressView()
-                                .frame(maxWidth: .infinity)
-                        } else {
-                            Text("Login")
-                                .frame(maxWidth: .infinity)
+                    VStack(spacing: 12) {
+                        TextField("Username", text: $username)
+                            .textContentType(.username)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .submitLabel(.next)
+                            .padding(12)
+                            .background(Color(.secondarySystemBackground),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        SecureField("Password", text: $password)
+                            .textContentType(.password)
+                            .submitLabel(.go)
+                            .onSubmit { if canSubmit { login() } }
+                            .padding(12)
+                            .background(Color(.secondarySystemBackground),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        if let error = errorMessage {
+                            Label(error, systemImage: "exclamationmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .transition(.opacity)
                         }
+
+                        Button(action: login) {
+                            Group {
+                                if isLoading {
+                                    ProgressView()
+                                        .tint(.white)
+                                } else {
+                                    Text("Login")
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(!canSubmit)
+                        .padding(.top, 4)
+                        .accessibilityLabel(isLoading ? "Logging in" : "Login")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(username.isEmpty || password.isEmpty || isLoading)
+
+                    Button("Create an account") {
+                        showRegister = true
+                    }
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
                 }
                 .padding(.horizontal, 32)
-
-                Button("Create an account") {
-                    showRegister = true
-                }
-
-                Spacer()
+                .padding(.bottom, 32)
+                .animation(.default, value: errorMessage)
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
             .sheet(isPresented: $showRegister) {
                 RegisterView()
             }
         }
+    }
+
+    private var canSubmit: Bool {
+        !username.isEmpty && !password.isEmpty && !isLoading
     }
 
     private func login() {

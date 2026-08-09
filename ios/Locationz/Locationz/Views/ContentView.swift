@@ -17,8 +17,16 @@ struct ContentView: View {
     var body: some View {
         Group {
             if !isReady {
-                Text("Loading ...")
-                    .foregroundStyle(.secondary)
+                VStack(spacing: 16) {
+                    Image(systemName: "location.circle.fill")
+                        .font(.system(size: 56))
+                        .foregroundStyle(.white, Color.accentColor)
+                        .accessibilityHidden(true)
+                    ProgressView()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemBackground))
+                .accessibilityLabel("Loading")
             } else if !api.isAuthenticated {
                 LoginView()
             } else if locationService.deviceId == nil {
@@ -47,6 +55,10 @@ struct ContentView: View {
                 }
             }
         }
+        // Crossfade between the loading / login / device-picker / main states
+        // instead of hard-cutting.
+        .animation(.easeInOut(duration: 0.2), value: isReady)
+        .animation(.easeInOut(duration: 0.2), value: api.isAuthenticated)
         .task {
             isReady = true
         }

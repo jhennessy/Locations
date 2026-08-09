@@ -11,9 +11,10 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Server") {
+                Section {
                     TextField("Server URL", text: $serverURL)
                         .textContentType(.URL)
+                        .keyboardType(.URL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .onSubmit {
@@ -22,56 +23,90 @@ struct SettingsView: View {
                         .onChange(of: serverURL) { _, newValue in
                             api.baseURL = newValue
                         }
+                } header: {
+                    Text("Server")
+                } footer: {
+                    Text("The base URL of your Locationz server.")
                 }
 
-                Section("Upload") {
+                Section {
                     Toggle("Aggressive upload", isOn: $locationService.aggressiveUpload)
 
-                    VStack(alignment: .leading) {
-                        Text("Batch size: \(Int(batchSize)) points")
-                        Slider(value: $batchSize, in: 1...50, step: 1)
-                            .onChange(of: batchSize) { _, newValue in
-                                locationService.batchSize = Int(newValue)
-                            }
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("Batch size") {
+                            Text("\(Int(batchSize)) points")
+                                .monospacedDigit()
+                        }
+                        Slider(value: $batchSize, in: 1...50, step: 1) {
+                            Text("Batch size")
+                        }
+                        .onChange(of: batchSize) { _, newValue in
+                            locationService.batchSize = Int(newValue)
+                        }
+                        .accessibilityValue("\(Int(batchSize)) points")
                     }
                     .disabled(locationService.aggressiveUpload)
-                    .opacity(locationService.aggressiveUpload ? 0.5 : 1)
 
-                    VStack(alignment: .leading) {
-                        Text("Max buffer age: \(Int(flushInterval))s")
-                        Slider(value: $flushInterval, in: 30...1800, step: 30)
-                            .onChange(of: flushInterval) { _, newValue in
-                                locationService.maxBufferAge = newValue
-                            }
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("Max buffer age") {
+                            Text("\(Int(flushInterval))s")
+                                .monospacedDigit()
+                        }
+                        Slider(value: $flushInterval, in: 30...1800, step: 30) {
+                            Text("Max buffer age")
+                        }
+                        .onChange(of: flushInterval) { _, newValue in
+                            locationService.maxBufferAge = newValue
+                        }
+                        .accessibilityValue("\(Int(flushInterval)) seconds")
                     }
                     .disabled(locationService.aggressiveUpload)
-                    .opacity(locationService.aggressiveUpload ? 0.5 : 1)
+                } header: {
+                    Text("Upload")
+                } footer: {
+                    if locationService.aggressiveUpload {
+                        Text("Aggressive upload sends each point as soon as it is recorded, ignoring the settings below.")
+                    }
                 }
 
                 Section("Device") {
-                    Button("Change Device") {
+                    Button {
                         locationService.stopTracking()
                         locationService.deviceId = nil
+                    } label: {
+                        Label("Change Device", systemImage: "iphone.gen3")
                     }
                 }
 
                 Section("Account") {
                     if let user = api.currentUser {
-                        Text("Logged in as \(user.username)")
-                            .foregroundStyle(.secondary)
+                        LabeledContent("Signed in as", value: user.username)
                     }
 
-                    Button("Logout", role: .destructive) {
+                    Button(role: .destructive) {
                         locationService.stopTracking()
                         locationService.deviceId = nil
                         Task { await api.logout() }
+                    } label: {
+                        Label("Logout", systemImage: "rectangle.portrait.and.arrow.right")
                     }
                 }
 
                 Section("Info") {
                     LabeledContent("Buffer", value: "\(locationService.buffer.count) points")
-                    LabeledContent("Status", value: locationService.isTracking ? "Tracking" : "Stopped")
+                    LabeledContent("Status") {
+                        Label(
+                            locationService.isTracking ? "Tracking" : "Stopped",
+                            systemImage: locationService.isTracking ? "location.fill" : "location.slash"
+                        )
+                        .foregroundStyle(locationService.isTracking ? .green : .secondary)
+                    }
                     LabeledContent("Permission", value: permissionText)
+                    if let version = Bundle.main.object(
+                        forInfoDictionaryKey: "CFBundleShortVersionString"
+                    ) as? String {
+                        LabeledContent("Version", value: version)
+                    }
                 }
             }
             .navigationTitle("Settings")
