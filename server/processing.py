@@ -22,6 +22,7 @@ from collections import defaultdict
 from typing import Optional
 
 import requests
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from models import Config, Device, DeviceState, Location, Place, Visit
@@ -41,6 +42,12 @@ VISIT_RADIUS_M = 50.0              # P95 of GPS scatter at known places
 LIFECYCLE_RADIUS_M = 150.0         # relaxed radius for lifecycle events (GPS drift)
 MIN_VISIT_DURATION_S = 300         # 5 minutes
 PLACE_SNAP_RADIUS_M = 75.0        # snap to existing place within this distance
+MAX_SILENCE_BRIDGE_S = 86400       # 24h: longest silence still credited to a visit.
+                                   # Chosen from the data: silences up to 24h end
+                                   # within ~300m of where they began (the user
+                                   # stayed put and the phone slept), while every
+                                   # silence beyond 24h ends a median 13km away —
+                                   # real travel, which must not become a visit.
 
 # Nominatim rate limiting (max 1 req/sec per OSM policy)
 _last_nominatim_call = 0.0
@@ -53,6 +60,7 @@ def get_thresholds(db: Session) -> dict:
         "visit_radius_m": VISIT_RADIUS_M,
         "min_visit_duration_s": MIN_VISIT_DURATION_S,
         "place_snap_radius_m": PLACE_SNAP_RADIUS_M,
+        "max_silence_bridge_s": MAX_SILENCE_BRIDGE_S,
     }
     rows = db.query(Config).filter(Config.key.in_(defaults.keys())).all()
     for row in rows:
@@ -127,6 +135,71 @@ def process_device_locations(
         return new_visits
 
 
+def _extend_visit(visit: Visit, pt_time: datetime.datetime) -> None:
+    """Move a visit's departure forward, keeping duration_seconds consistent."""
+    if pt_time <= visit.departure:
+        return
+    visit.departure = pt_time
+    visit.duration_seconds = int((pt_time - visit.arrival).total_seconds())
+
+
+def _sync_place_duration(db: Session, visit: Visit) -> None:
+    """Recompute the parent Place's total duration from its visits.
+
+    The place total used to be credited once, at promotion, using the duration
+    known at that instant — but an open visit keeps growing afterwards, so the
+    total drifted low (~190h understated across the production dataset).
+    Summing the visits is cheap and cannot drift.
+    """
+    place = db.query(Place).filter(Place.id == visit.place_id).first()
+    if place is None:
+        return
+    db.flush()
+    total = (
+        db.query(func.coalesce(func.sum(Visit.duration_seconds), 0))
+        .filter(Visit.place_id == place.id)
+        .scalar()
+    )
+    place.total_duration_seconds = int(total or 0)
+
+
+def _open_visit(
+    db: Session,
+    state: DeviceState,
+    user_id: int,
+    device_id: int,
+    thresholds: dict,
+    lat: float,
+    lon: float,
+    arrival: datetime.datetime,
+    departure: datetime.datetime,
+) -> Visit:
+    """Snap a dwell cluster to a Place and create the corresponding Visit."""
+    place = snap_to_place(db, user_id, lat, lon, thresholds)
+    if not place.address:
+        addr = reverse_geocode(place.latitude, place.longitude)
+        if addr:
+            place.address = addr
+    place.visit_count += 1
+
+    visit = Visit(
+        device_id=device_id,
+        place_id=place.id,
+        latitude=lat,
+        longitude=lon,
+        arrival=arrival,
+        departure=departure,
+        duration_seconds=int((departure - arrival).total_seconds()),
+        address=place.address,
+        is_open=True,
+    )
+    db.add(visit)
+    db.flush()
+    state.anchor_latitude = lat
+    state.anchor_longitude = lon
+    return visit
+
+
 def _run_state_machine(
     db: Session,
     state: DeviceState,
@@ -141,6 +214,7 @@ def _run_state_machine(
 ) -> list[Visit]:
     """Core state machine: process a sequence of locations and update DeviceState."""
     new_visits = []
+    max_silence_bridge = thresholds.get("max_silence_bridge_s", MAX_SILENCE_BRIDGE_S)
 
     # Defensive: a non-stationary state should never carry an open_visit_id.
     # If we find one (e.g. from a historical concurrent-write bug), clear it
@@ -179,18 +253,37 @@ def _run_state_machine(
                 if state.open_visit_id:
                     visit = db.query(Visit).filter(Visit.id == state.open_visit_id).first()
                     if visit:
-                        visit.departure = pt_time
-                        visit.duration_seconds = int((pt_time - visit.arrival).total_seconds())
+                        _extend_visit(visit, pt_time)
+                        _sync_place_duration(db, visit)
             else:
-                # Departed — finalize the open visit
+                # Departed — finalize the open visit.
+                #
+                # The phone sleeps (SLC/geofence) while the user is stationary and
+                # emits nothing until they physically leave, so this departing point
+                # is typically the first of a wake burst that clears the geofence
+                # within ~3 minutes.  The silence before it was time spent *here*,
+                # not in transit: credit it to the visit rather than discarding it,
+                # which is what previously truncated every overnight stay.
                 if state.open_visit_id:
                     visit = db.query(Visit).filter(Visit.id == state.open_visit_id).first()
                     if visit:
+                        silence = (pt_time - visit.departure).total_seconds()
+                        if 0 < silence <= max_silence_bridge:
+                            _extend_visit(visit, pt_time)
+                        elif silence > max_silence_bridge:
+                            # Too long to assume presence (e.g. a flight, or the
+                            # phone was off).  Leave departure at the last
+                            # confirmed point rather than inventing a stay.
+                            logger.debug(
+                                "Visit %s: silence of %.1fh exceeds bridge cap, not extending",
+                                visit.id, silence / 3600,
+                            )
                         visit.is_open = False
                         # Update centroid from collected cluster points
                         if cluster_lats:
                             visit.latitude = statistics.median(cluster_lats)
                             visit.longitude = statistics.median(cluster_lons)
+                        _sync_place_duration(db, visit)
 
                 # Reset for new potential stay
                 cluster_lats.clear()
@@ -233,7 +326,6 @@ def _run_state_machine(
                                 if addr:
                                     place.address = addr
                             place.visit_count += 1
-                            place.total_duration_seconds += int(duration)
                             visit = Visit(
                                 device_id=device_id, place_id=place.id,
                                 latitude=centroid_lat, longitude=centroid_lon,
@@ -243,6 +335,7 @@ def _run_state_machine(
                             )
                             db.add(visit)
                             db.flush()
+                            _sync_place_duration(db, visit)
                             state.open_visit_id = visit.id
                             state.anchor_latitude = centroid_lat
                             state.anchor_longitude = centroid_lon
@@ -260,6 +353,33 @@ def _run_state_machine(
                 dist = haversine_m(state.anchor_latitude, state.anchor_longitude, pt_lat, pt_lon)
             else:
                 dist = float("inf")
+
+            # The phone can arrive somewhere, sleep before it has logged
+            # min_duration worth of confirming points, and only wake once the
+            # user leaves.  The cluster would then be discarded even though the
+            # silence itself is the evidence of a long stay.  Promote it
+            # retroactively: the dwell ran from arrival until the phone woke.
+            if (
+                state.open_visit_id is None
+                and cluster_lats
+                and state.last_confirmed_at is not None
+                and state.arrived_at is not None
+                and dist > radius
+            ):
+                silence = (pt_time - state.last_confirmed_at).total_seconds()
+                dwell = (pt_time - state.arrived_at).total_seconds()
+                if silence >= min_duration and dwell <= max_silence_bridge:
+                    visit = _open_visit(
+                        db, state, user_id, device_id, thresholds,
+                        statistics.median(cluster_lats), statistics.median(cluster_lons),
+                        state.arrived_at, pt_time,
+                    )
+                    visit.is_open = False
+                    _sync_place_duration(db, visit)
+                    new_visits.append(visit)
+                    state.open_visit_id = None
+                    cluster_lats.clear()
+                    cluster_lons.clear()
 
             if dist <= radius:
                 # Still near the cluster — accumulate
@@ -283,7 +403,6 @@ def _run_state_machine(
                             place.address = addr
 
                     place.visit_count += 1
-                    place.total_duration_seconds += int(duration)
 
                     visit = Visit(
                         device_id=device_id,
@@ -298,6 +417,7 @@ def _run_state_machine(
                     )
                     db.add(visit)
                     db.flush()
+                    _sync_place_duration(db, visit)
                     state.open_visit_id = visit.id
                     new_visits.append(visit)
             else:
@@ -339,6 +459,14 @@ def snap_to_place(
             best_place = p
 
     if best_place is not None and best_dist <= snap_radius:
+        # Nudge the stored centroid toward this visit, weighted by how many
+        # visits already shaped it.  Without this a Place keeps the coordinates
+        # of its *first* visit forever, so an early GPS outlier permanently
+        # offsets the snap disc for every later visit.  An established place
+        # barely moves; a new one converges quickly.
+        w = max(best_place.visit_count or 0, 0)
+        best_place.latitude = (best_place.latitude * w + lat) / (w + 1)
+        best_place.longitude = (best_place.longitude * w + lon) / (w + 1)
         return best_place
 
     new_place = Place(
@@ -439,6 +567,7 @@ def reprocess_all(db: Session, user_id: int) -> dict:
                 visit = db.query(Visit).filter(Visit.id == state.open_visit_id).first()
                 if visit:
                     visit.is_open = False
+                    _sync_place_duration(db, visit)
             total_visits += len(visits)
 
     db.commit()

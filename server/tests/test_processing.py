@@ -300,6 +300,197 @@ class TestStateMachine:
         # Should span from 22:00 to ~07:00 (9 hours)
         assert visits[0].duration_seconds >= 32000  # at least 8.9 hours
 
+    @patch("processing.reverse_geocode", return_value="Test Address")
+    def test_total_silence_overnight_is_credited(self, mock_geocode, db, test_user, test_device):
+        """A night with NO points at all must still count as time at the place.
+
+        This is the real production pattern: iOS sleeps in SLC mode and emits
+        nothing until the user physically exits the geofence in the morning.
+        The old code froze departure at the last evening point and discarded
+        the whole night.
+        """
+        state = DeviceState(device_id=test_device.id, state="unknown")
+        db.add(state)
+        db.flush()
+
+        evening = datetime.datetime(2024, 1, 15, 21, 30, 0)
+        locs = [
+            _make_location(47.3823, 8.4966, evening, test_device.id),
+            _make_location(47.3824, 8.4967, evening + datetime.timedelta(minutes=3), test_device.id),
+            _make_location(47.3823, 8.4965, evening + datetime.timedelta(minutes=8), test_device.id),
+            # --- 8.5 hours of complete silence (phone asleep) ---
+            # Wake burst: first point is already outside the visit radius,
+            # which is how the geofence exit manifests.
+            _make_location(47.3835, 8.4980, datetime.datetime(2024, 1, 16, 6, 5, 0), test_device.id),
+        ]
+        for loc in locs:
+            db.add(loc)
+        db.flush()
+
+        thresholds = {"visit_radius_m": 50.0, "min_visit_duration_s": 300,
+                      "place_snap_radius_m": 75.0, "max_horizontal_accuracy_m": 100.0}
+        visits = _run_state_machine(
+            db, state, locs, test_user.id, test_device.id,
+            50.0, 150.0, 300, 100.0, thresholds,
+        )
+
+        assert len(visits) == 1
+        v = visits[0]
+        assert v.is_open is False
+        # Departure should be bridged to the wake point (06:05), not frozen at 21:38.
+        assert v.departure == datetime.datetime(2024, 1, 16, 6, 5, 0)
+        assert v.duration_seconds >= 8 * 3600, "the night was discarded"
+
+    @patch("processing.reverse_geocode", return_value="Test Address")
+    def test_dwell_promoted_when_phone_slept_before_min_duration(
+        self, mock_geocode, db, test_user, test_device
+    ):
+        """Arrive, sleep almost immediately, wake far away — still a visit.
+
+        The phone can reach a place and go quiet before it has logged
+        min_visit_duration_s worth of confirming points.  The cluster used to be
+        discarded outright, losing the whole stay (~1300h across production
+        data).  The silence itself is the evidence of dwell.
+        """
+        state = DeviceState(device_id=test_device.id, state="unknown")
+        db.add(state)
+        db.flush()
+
+        arrive = datetime.datetime(2024, 1, 15, 23, 0, 0)
+        locs = [
+            # Only ~90s of points before the phone sleeps — under min_duration.
+            _make_location(47.3823, 8.4966, arrive, test_device.id),
+            _make_location(47.3824, 8.4967, arrive + datetime.timedelta(seconds=90), test_device.id),
+            # --- 7h silence ---
+            # Wakes up already away from the cluster.
+            _make_location(47.3900, 8.5100, arrive + datetime.timedelta(hours=7), test_device.id),
+        ]
+        for loc in locs:
+            db.add(loc)
+        db.flush()
+
+        thresholds = {"visit_radius_m": 50.0, "min_visit_duration_s": 300,
+                      "place_snap_radius_m": 75.0, "max_horizontal_accuracy_m": 100.0,
+                      "max_silence_bridge_s": 86400}
+        visits = _run_state_machine(
+            db, state, locs, test_user.id, test_device.id,
+            50.0, 150.0, 300, 100.0, thresholds,
+        )
+
+        assert len(visits) == 1, "the overnight dwell was discarded"
+        assert visits[0].is_open is False
+        assert visits[0].duration_seconds >= 6 * 3600
+
+    @patch("processing.reverse_geocode", return_value="Test Address")
+    def test_brief_stop_while_moving_is_not_a_visit(self, mock_geocode, db, test_user, test_device):
+        """A short pause with continuous GPS must not become a visit.
+
+        Guards the dwell-promotion path: it should fire on silence, not on
+        ordinary traffic-light stops where points keep arriving.
+        """
+        state = DeviceState(device_id=test_device.id, state="unknown")
+        db.add(state)
+        db.flush()
+
+        start = datetime.datetime(2024, 1, 15, 12, 0, 0)
+        locs = [
+            _make_location(47.3823, 8.4966, start + datetime.timedelta(seconds=s), test_device.id)
+            for s in (0, 30, 60, 90, 120)
+        ]
+        # Drives off, still reporting continuously.
+        locs.append(_make_location(47.3900, 8.5100, start + datetime.timedelta(seconds=170), test_device.id))
+        for loc in locs:
+            db.add(loc)
+        db.flush()
+
+        thresholds = {"visit_radius_m": 50.0, "min_visit_duration_s": 300,
+                      "place_snap_radius_m": 75.0, "max_horizontal_accuracy_m": 100.0,
+                      "max_silence_bridge_s": 86400}
+        visits = _run_state_machine(
+            db, state, locs, test_user.id, test_device.id,
+            50.0, 150.0, 300, 100.0, thresholds,
+        )
+
+        assert visits == []
+
+    @patch("processing.reverse_geocode", return_value="Test Address")
+    def test_silence_beyond_cap_is_not_credited(self, mock_geocode, db, test_user, test_device):
+        """A multi-day silence (flight, phone off) must NOT become a giant visit."""
+        state = DeviceState(device_id=test_device.id, state="unknown")
+        db.add(state)
+        db.flush()
+
+        start = datetime.datetime(2024, 1, 15, 10, 0, 0)
+        locs = [
+            _make_location(47.3823, 8.4966, start, test_device.id),
+            _make_location(47.3824, 8.4967, start + datetime.timedelta(minutes=3), test_device.id),
+            _make_location(47.3823, 8.4965, start + datetime.timedelta(minutes=8), test_device.id),
+            # Reappears 3 days later on another continent.
+            _make_location(40.7128, -74.0060, start + datetime.timedelta(days=3), test_device.id),
+        ]
+        for loc in locs:
+            db.add(loc)
+        db.flush()
+
+        thresholds = {"visit_radius_m": 50.0, "min_visit_duration_s": 300,
+                      "place_snap_radius_m": 75.0, "max_horizontal_accuracy_m": 100.0,
+                      "max_silence_bridge_s": 50400}
+        visits = _run_state_machine(
+            db, state, locs, test_user.id, test_device.id,
+            50.0, 150.0, 300, 100.0, thresholds,
+        )
+
+        assert len(visits) == 1
+        # Departure stays at the last confirmed point; we do not invent 3 days.
+        assert visits[0].duration_seconds < 3600
+
+    @patch("processing.reverse_geocode", return_value="Test Address")
+    def test_place_total_duration_matches_visits(self, mock_geocode, db, test_user, test_device):
+        """place.total_duration_seconds must equal the sum of its visits.
+
+        It used to be credited once at promotion, so it missed everything the
+        visit accumulated afterwards.
+        """
+        state = DeviceState(device_id=test_device.id, state="unknown")
+        db.add(state)
+        db.flush()
+
+        start = datetime.datetime(2024, 1, 15, 9, 0, 0)
+        locs = [_make_location(47.3823, 8.4966, start + datetime.timedelta(minutes=m), test_device.id)
+                for m in (0, 3, 6, 10, 20, 40, 90, 150)]
+        # Then leave.
+        locs.append(_make_location(47.3700, 8.5100, start + datetime.timedelta(minutes=160), test_device.id))
+        for loc in locs:
+            db.add(loc)
+        db.flush()
+
+        thresholds = {"visit_radius_m": 50.0, "min_visit_duration_s": 300,
+                      "place_snap_radius_m": 75.0, "max_horizontal_accuracy_m": 100.0}
+        visits = _run_state_machine(
+            db, state, locs, test_user.id, test_device.id,
+            50.0, 150.0, 300, 100.0, thresholds,
+        )
+        db.flush()
+
+        assert len(visits) == 1
+        place = db.query(Place).filter(Place.id == visits[0].place_id).first()
+        summed = sum(v.duration_seconds for v in db.query(Visit).filter(Visit.place_id == place.id))
+        assert place.total_duration_seconds == summed
+        assert place.total_duration_seconds >= 150 * 60
+
+    def test_snap_updates_centroid_toward_new_visit(self, db, test_user):
+        """Snapping nudges the stored centroid instead of freezing it forever."""
+        p = snap_to_place(db, test_user.id, 47.3823, 8.4966, {"place_snap_radius_m": 75.0})
+        p.visit_count = 1
+        db.flush()
+        original_lat = p.latitude
+
+        # A second visit ~40m north snaps to the same place and should move it.
+        again = snap_to_place(db, test_user.id, 47.38266, 8.4966, {"place_snap_radius_m": 75.0})
+        assert again.id == p.id
+        assert again.latitude != original_lat
+        assert original_lat < again.latitude < 47.38266
+
 
 # =====================================================================
 # Full pipeline tests

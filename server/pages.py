@@ -978,6 +978,7 @@ _THRESHOLD_LABELS = {
     "visit_radius_m": ("Visit Radius (m)", "Max distance from anchor to count as stationary (50m = P95 of real scatter)"),
     "min_visit_duration_s": ("Min Visit Duration (s)", "Minimum seconds to count as a visit (300 = 5 min)"),
     "place_snap_radius_m": ("Place Snap Radius (m)", "Snap visit to existing place if within this distance"),
+    "max_silence_bridge_s": ("Max Silence Bridge (s)", "Longest GPS silence still credited to a visit (86400 = 24h)"),
 }
 
 
